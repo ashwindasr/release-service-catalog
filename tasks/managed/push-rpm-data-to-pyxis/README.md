@@ -4,6 +4,17 @@ Tekton task that extracts all rpms from the sboms and pushes them to Pyxis as an
 In addition, it will also update ContainerImage.content_sets field in Pyxis to include
 all repository_id strings found in rpm purl strings in the sboms.
 
+## Behavior
+
+### Efficient SBOM Download
+The task deduplicates SBOM downloads by `imageId` to avoid downloading the same SBOM multiple times when multiple components reference the same image. This significantly reduces download time and network usage.
+
+### Complete Pyxis Data Push
+While SBOMs are downloaded only once per unique `imageId`, the task still pushes RPM data to Pyxis for every image instance. This ensures that all images in the snapshot have their RPM data properly uploaded to Pyxis, even if they share the same SBOM.
+
+### Simple Filename Generation
+SBOM files are saved using the `imageId` as the filename (e.g., `{imageId}.json`), making them easy to locate and reference during the upload phase.
+
 ## Parameters
 
 | Name                    | Description                                                                                                                | Optional | Default value           |

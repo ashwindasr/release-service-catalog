@@ -151,6 +151,29 @@ spec:
 
         NUM_COMPONENTS=$(jq '.components | length' "${PYXIS_FILE}")
 
+        # Create a mapping of unique imageIds to their SBOM files for efficient download
+        echo "Creating unique imageId mapping for efficient SBOM download..."
+        UNIQUE_IMAGES_FILE="$(mktemp)"
+        jq '
+          # Flatten components with their containerImage preserved for each pyxisImage
+          [.components[] | .containerImage as $containerImage | .pyxisImages[] | {
+            imageId: .imageId,
+            pyxisImage: .,
+            containerImage: $containerImage
+          }] | 
+          group_by(.imageId) | 
+          map({
+            imageId: .[0].imageId,
+            pyxisImage: .[0].pyxisImage,
+            containerImage: .[0].containerImage,
+            allInstances: .
+          })
+        ' "${PYXIS_FILE}" > "${UNIQUE_IMAGES_FILE}"
+        
+        UNIQUE_IMAGE_COUNT=$(jq '. | length' "${UNIQUE_IMAGES_FILE}")
+        TOTAL_IMAGES=$(jq '[.components[].pyxisImages | length] | add' "${PYXIS_FILE}")
+        echo "Found $UNIQUE_IMAGE_COUNT unique imageIds out of $TOTAL_IMAGES total images"
+
         SBOM_PATH="$(dirname "$(params.pyxisJsonPath)")/downloaded-sboms"
         # The dir might already exist in case of retries of the task.
         # No need for a cleanup - we will just override the files.
@@ -192,6 +215,7 @@ spec:
             local arch
             local platform
             
+            # Use imageId for filename since we're deduplicating by imageId
             file="$(jq -r '.imageId' <<< "$pyxis_image").json"
             digest="$(jq -r '.digest' <<< "$pyxis_image")"
             arch_digest="$(jq -r '.arch_digest' <<< "$pyxis_image")"
@@ -216,25 +240,21 @@ spec:
             fi
         }
 
-        # Collect all download tasks first
+        # Collect unique download tasks
         declare -a download_tasks=()
         declare -a task_images=()
         declare -a task_urls=()
         
-        for (( i=0; i < NUM_COMPONENTS; i++ )); do
-          COMPONENT=$(jq -c --argjson i "$i" '.components[$i]' "${PYXIS_FILE}")
-          IMAGEURL=$(jq -r '.containerImage' <<< "${COMPONENT}")
-          NUM_PYXIS_IMAGES=$(jq '.pyxisImages | length' <<< "${COMPONENT}")
+        for (( i=0; i < UNIQUE_IMAGE_COUNT; i++ )); do
+          UNIQUE_IMAGE=$(jq -c --argjson i "$i" '.[$i]' "${UNIQUE_IMAGES_FILE}")
+          PYXIS_IMAGE=$(jq -c '.pyxisImage' <<< "${UNIQUE_IMAGE}")
+          IMAGEID=$(jq -r '.imageId' <<< "${UNIQUE_IMAGE}")
+          IMAGEURL=$(jq -r '.containerImage' <<< "${UNIQUE_IMAGE}")
           
-          for (( j=0; j < NUM_PYXIS_IMAGES; j++ )); do
-            PYXIS_IMAGE=$(jq -c --argjson j "$j" '.pyxisImages[$j]' <<< "${COMPONENT}")
-            IMAGEID=$(jq -r '.imageId' <<< "$PYXIS_IMAGE")
-            
-            # Store task information for parallel execution
-            download_tasks+=("$PYXIS_IMAGE")
-            task_images+=("$IMAGEID")
-            task_urls+=("$IMAGEURL")
-          done
+          # Store task information for parallel execution
+          download_tasks+=("$PYXIS_IMAGE")
+          task_images+=("$IMAGEID")
+          task_urls+=("$IMAGEURL")
         done
 
         # Process downloads in parallel batches
@@ -288,9 +308,9 @@ spec:
 
         sbom_files=(*.json)
         SBOM_COUNT=${#sbom_files[@]}
-        PYXIS_IMAGES=$(jq '[.components[].pyxisImages | length] | add' "${PYXIS_FILE}")
-        if [ "$SBOM_COUNT" != "$PYXIS_IMAGES" ]; then
-          echo "ERROR: Expected to fetch sbom for $PYXIS_IMAGES images, but only $SBOM_COUNT were saved"
+        if [ "$SBOM_COUNT" != "$UNIQUE_IMAGE_COUNT" ]; then
+          echo "ERROR: Expected to fetch sbom for $UNIQUE_IMAGE_COUNT unique images, but only $SBOM_COUNT were saved"
+          echo "This might indicate download failures or file conflicts occurred"
           exit 1
         fi
     - name: push-rpm-data-to-pyxis
@@ -342,17 +362,41 @@ spec:
         SBOM_PATH="$(dirname "$(params.pyxisJsonPath)")/downloaded-sboms"
         cd "$(params.dataDir)/${SBOM_PATH}"
 
+        # Reconstruct the path to the pyxis file
+        PYXIS_FILE="$(params.dataDir)/$(params.pyxisJsonPath)"
+
+        # Create a mapping of all imageIds that need to be pushed to Pyxis
+        echo "Creating mapping for all imageIds that need to be pushed to Pyxis..."
+        ALL_IMAGES_FILE="$(mktemp)"
+        jq '
+          # Flatten components with their containerImage preserved for each pyxisImage
+          [.components[] | .containerImage as $containerImage | .pyxisImages[] | {
+            imageId: .imageId,
+            containerImage: $containerImage
+          }]
+        ' "${PYXIS_FILE}" > "${ALL_IMAGES_FILE}"
+        
+        TOTAL_IMAGES_TO_PUSH=$(jq '. | length' "${ALL_IMAGES_FILE}")
+        echo "Will push RPM data for $TOTAL_IMAGES_TO_PUSH total images"
+
         N=$(params.concurrentLimit)  # The maximum number of images to be processed at once
         declare -a jobs=()
-        json_files=(*.json)
-        total=${#json_files[@]}
         count=0
         success=true
-        echo "Starting RPM data upload for $total files in total. " \
-          "Up to $N files will be uploaded at once..."
+        echo "Starting RPM data upload for $TOTAL_IMAGES_TO_PUSH images in total. " \
+          "Up to $N images will be uploaded at once..."
 
-        for FILE in *.json; do
-          IMAGEID=$(echo "$FILE" | cut -d '.' -f 1)
+        for (( i=0; i < TOTAL_IMAGES_TO_PUSH; i++ )); do
+          IMAGE_DATA=$(jq -c --argjson i "$i" '.[$i]' "${ALL_IMAGES_FILE}")
+          IMAGEID=$(jq -r '.imageId' <<< "$IMAGE_DATA")
+          CONTAINER_IMAGE=$(jq -r '.containerImage' <<< "$IMAGE_DATA")
+          
+          # Find the corresponding SBOM file
+          SBOM_FILE="${IMAGEID}.json"
+          if [ ! -f "$SBOM_FILE" ]; then
+            echo "ERROR: SBOM file $SBOM_FILE not found for image $IMAGEID"
+            exit 1
+          fi
 
           # Extract the format information using jq
           UPLOAD_SCRIPT=$(
@@ -363,23 +407,23 @@ spec:
                 "upload_rpm_data"
               else
                 empty
-              end end' "$FILE"
+              end end' "$SBOM_FILE"
           )
 
           # If UPLOAD_SCRIPT is empty, it's not a valid SBOM (CycloneDX or SPDX)
           if [ -z "$UPLOAD_SCRIPT" ]; then
-            echo "Error: ${FILE}: not a valid SBOM (CycloneDX or SPDX)"
+            echo "Error: ${SBOM_FILE}: not a valid SBOM (CycloneDX or SPDX)"
             exit 1
           fi
 
-          echo Uploading RPM data to Pyxis for IMAGE: "$IMAGEID" with SBOM: "$FILE using script: $UPLOAD_SCRIPT"
-          $UPLOAD_SCRIPT --retry --image-id "$IMAGEID" --sbom-path "$FILE" --verbose > "${IMAGEID}.out" 2>&1 &
+          echo "Uploading RPM data to Pyxis for IMAGE: $IMAGEID with SBOM: $SBOM_FILE using script: $UPLOAD_SCRIPT"
+          $UPLOAD_SCRIPT --retry --image-id "$IMAGEID" --sbom-path "$SBOM_FILE" --verbose > "${IMAGEID}.out" 2>&1 &
 
           jobs+=($!)  # Save the background process ID
           images+=("$IMAGEID")
           ((++count))
 
-          if [ $((count%N)) -eq 0 ] || [ $((count)) -eq "$total" ]; then
+          if [ $((count%N)) -eq 0 ] || [ $((count)) -eq "$TOTAL_IMAGES_TO_PUSH" ]; then
             echo Waiting for the current batch of background processes to finish
             for job_id in "${!jobs[@]}"; do
               if ! wait "${jobs[job_id]}"; then
